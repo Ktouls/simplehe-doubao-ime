@@ -1,7 +1,17 @@
 package com.jdh.simplehe;
 
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
+import android.view.inputmethod.InputConnection;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -87,6 +97,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static volatile long cfgSpaceTtlMs = 1500L;
     private static volatile long cfgClickTtlMs = 2500L;
     private static volatile boolean cfgTypefaceCache = true;
+    private static volatile boolean cfgSwipeDown = true;
+    private static volatile boolean cfgSwipeLabel = true;
+    private static volatile float cfgSwipeThresholdDp = 30f;
 
     // ---- MIUI 字体回退缓存 ----
     /*
@@ -263,6 +276,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
         hookCommitText(lp.classLoader);
         installTypefaceCache(lp.classLoader);
+        installSwipeDown(lp.classLoader);
     }
 
     // =====================================================================
@@ -299,6 +313,19 @@ public final class HeEntry implements IXposedHookLoadPackage {
         cfgClickTtlMs = clampLong(conf.get("click_ttl_ms"), cfgClickTtlMs, 200, 5000);
         cfgStaleGuardMs = clampLong(conf.get("stale_guard_ms"), cfgStaleGuardMs, 0, 5000);
         cfgTypefaceCache = bool(conf.get("typeface_cache"), cfgTypefaceCache);
+        cfgSwipeDown = bool(conf.get("swipe_down"), cfgSwipeDown);
+        cfgSwipeLabel = bool(conf.get("swipe_label"), cfgSwipeLabel);
+        cfgSwipeThresholdDp = clampFloat(conf.get("swipe_down_threshold"), cfgSwipeThresholdDp, 8f, 120f);
+    }
+
+    private static float clampFloat(String value, float fallback, float min, float max) {
+        if (value == null) return fallback;
+        try {
+            float parsed = Float.parseFloat(value);
+            return Math.max(min, Math.min(max, parsed));
+        } catch (Throwable ignored) {
+            return fallback;
+        }
     }
 
     private static boolean bool(String value, boolean fallback) {
@@ -1099,6 +1126,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
+                        if (param.thisObject instanceof InputConnection) {
+                            lastIc = (InputConnection) param.thisObject;
+                        }
                         onCommitText(param);
                     } catch (Throwable t) {
                         HeLog.f("ERR", "commitText 处理异常: " + t);
@@ -1547,6 +1577,850 @@ public final class HeEntry implements IXposedHookLoadPackage {
             return true;
         }
         return containsHan(origin);
+    }
+
+    // =====================================================================
+    // 下滑手势：每个键框内、字母下方下滑，触发该键绑定的动作
+    // =====================================================================
+    /*
+     * 豆包键盘是一个自绘 View：KeyboardView 继承 RelativeLayout，按键不是子 View，
+     * 命中判定在 native（nativeTouch）。所以在 Java 层只能按布局自己算键位：
+     * assets/skin/default/layout/input_kbd_pinyin26.xml 里 4 行等高，
+     *   row1  Q W E R T Y U I O P     每键 width_weight=10
+     *   row2  A=15, S D F G H J K=10, L=15
+     *   row3  分词=15, Z X C V B N M=10, 退格=15
+     * 阈值与判定照 swipe_r46 的成熟参数：默认 30dp，向下位移超过阈值且竖直占优、
+     * 只对字母键生效，越阈值之后的 MOVE/UP 全部吞掉，避免字母上屏。
+     */
+
+    private static final String KEYBOARD_VIEW = "com.bytedance.android.input.keyboard.KeyboardView";
+    private static final String ROW1 = "QWERTYUIOP";
+    private static final String ROW2 = "ASDFGHJKL";
+    private static final String ROW3 = "ZXCVBNM";
+
+    private static volatile InputConnection lastIc;
+    private static volatile ClassLoader appLoader;
+    private static final Map<View, SwipeLabelView> labelOverlays = new HashMap<>();
+    private static final Map<Character, Integer> probeCounts = new HashMap<>();
+    private static int probeAny;
+    private static int probeDraws;
+    private static int probeTouches;
+    private static int probeAttach;
+    private static int probeTouchViews;
+    private static int probeHost;
+    private static volatile Object imeService;
+    private static boolean hierDumped;
+    private static int hierLines;
+    private static float swipeDownX;
+    private static float swipeDownY;
+    private static char swipeKey;
+    private static boolean swipeArmed;
+    private static long swipeAt;
+
+    private static void installSwipeDown(ClassLoader loader) {
+        if (!cfgSwipeDown) {
+            HeLog.f("INIT", "下滑手势开关关闭，未安装");
+            return;
+        }
+        try {
+            appLoader = loader;
+            Class<?> kv = Class.forName(KEYBOARD_VIEW, false, loader);
+            XposedBridge.hookAllMethods(kv, "onTouchEvent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (onKeyboardTouch(param)) param.setResult(Boolean.TRUE);
+                    } catch (Throwable t) {
+                        HeLog.f("ERR", "下滑手势处理异常: " + t);
+                    }
+                }
+            });
+            HeLog.f("INIT", "下滑手势 Hook 已安装（threshold=" + cfgSwipeThresholdDp + "dp）pid="
+                    + android.os.Process.myPid() + " proc=" + procName());
+            if (cfgSwipeLabel) {
+                XposedBridge.hookAllMethods(kv, "onDraw", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!(param.thisObject instanceof View)) return;
+                            View v = (View) param.thisObject;
+                            if (labelOverlays.containsKey(v)) return;
+                            v.post(new LabelAttachTask(v));
+                        } catch (Throwable t) {
+                            HeLog.f("ERR", "挂标签层异常: " + t);
+                        }
+                    }
+                });
+            }
+            // 划选：native 每次挪光标都回调 onUpdateSelection，我们据此扩展选区
+            try {
+                Class<?> jniCls = Class.forName(KEYBOARD_JNI, false, loader);
+                XposedBridge.hookAllMethods(jniCls, "onUpdateSelection", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (!selectMode || param.args.length < 3) return;
+                            Object a = param.args[2];
+                            if (a instanceof Integer) extendSelection((Integer) a);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                HeLog.f("ERR", "划选回调挂载失败: " + t);
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "下滑手势 Hook 失败: " + t);
+        }
+    }
+
+    /** 返回 true 表示这次事件被我们吞掉，不交给 native。 */
+    private static boolean onKeyboardTouch(XC_MethodHook.MethodHookParam param) {
+        Object arg = param.args.length > 0 ? param.args[0] : null;
+        if (!(arg instanceof MotionEvent)) return false;
+        MotionEvent ev = (MotionEvent) arg;
+        if (ev.getPointerCount() > 1) {
+            swipeArmed = false;
+            swipeKey = 0;
+            return false;
+        }
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            swipeDownX = ev.getX();
+            swipeDownY = ev.getY();
+            swipeKey = keyAt(param.thisObject, swipeDownX, swipeDownY);
+            swipeArmed = false;
+            swipeAt = 0L;
+            HeLog.f("SWIPE", "DOWN x=" + (int) swipeDownX + " y=" + (int) swipeDownY
+                    + " w=" + ((View) param.thisObject).getWidth()
+                    + " h=" + ((View) param.thisObject).getHeight()
+                    + " row=" + (int) (swipeDownY / (((View) param.thisObject).getHeight() / 4f))
+                    + " key=" + swipeKey);
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (swipeKey == 0) return false;
+            String act = actionForKey(swipeKey);
+            if (act == null) return false;
+            if (!swipeArmed) {
+                float dy = ev.getY() - swipeDownY;
+                float dx = Math.abs(ev.getX() - swipeDownX);
+                float threshold = cfgSwipeThresholdDp * density();
+                if (dy > threshold && dy > dx) {
+                    swipeArmed = true;
+                    swipeAt = System.currentTimeMillis();
+                    if ("moveselect".equals(act)) {
+                        cancelNative(param, ev);
+                        startSelectMode(ev.getX());
+                    } else {
+                        cancelNative(param, ev);
+                    }
+                    if (cfgDebug) {
+                        HeLog.f("SWIPE", "ARM key=" + swipeKey + " dy=" + (int) dy + " 阈值=" + (int) threshold);
+                    }
+                }
+            }
+            if (swipeArmed && "moveselect".equals(act)) {
+                // 划选：手势完全归模块，按横向位移换算字符步进，直接拉选区
+                applySelectByDx(ev.getX());
+                return true;
+            }
+            return swipeArmed;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            boolean handled = swipeArmed;
+            char key = swipeKey;
+            swipeArmed = false;
+            swipeKey = 0;
+            if (handled) {
+                if ("moveselect".equals(actionForKey(key))) {
+                    endSelectMode();
+                    return true;
+                }
+                performSwipeAction(key);
+            }
+            return handled;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            swipeArmed = false;
+            swipeKey = 0;
+            endSelectMode();
+            return false;
+        }
+        return false;
+    }
+
+    /** 停下 native 的按键状态：补发一个 ACTION_CANCEL，避免它卡在按下/长按态。 */
+    private static void cancelNative(XC_MethodHook.MethodHookParam param, MotionEvent ev) {
+        try {
+            MotionEvent cancel = MotionEvent.obtain(ev.getDownTime(), ev.getEventTime(),
+                    MotionEvent.ACTION_CANCEL, ev.getX(), ev.getY(), 0);
+            XposedBridge.invokeOriginalMethod(param.method, param.thisObject, new Object[]{cancel});
+            cancel.recycle();
+            HeLog.f("SWIPE", "已向 native 补发 ACTION_CANCEL");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "补发 ACTION_CANCEL 失败: " + t);
+        }
+    }
+
+    /**
+     * 26 键的行几何：豆包把键区按 dp 常量排布（本机实测 1080×791、density=2.75 时
+     * 首行顶 171px、行高 129px、行距 157px，即 62.2 / 46.9 / 57.1dp）。
+     * 只要按键盘自身高度和密度换算，换任何分辨率/密度都自动成立；
+     * 高度明显不是常规值时退化为按比例切分，保证不会画到键盘外。
+     */
+    private static float[] geomOf(View view) {
+        float d = view.getResources().getDisplayMetrics().density;
+        float h = view.getHeight();
+        float top = 62.2f * d;
+        float bottom = 7.3f * d;
+        float gap = 10.2f * d;
+        float rows = h - top - bottom - 3f * gap;
+        if (rows <= 0f || rows > h) {
+            top = 0.2162f * h;
+            rows = 0.6521f * h;
+            gap = 0.03546f * h;
+        }
+        float rowH = rows / 4f;
+        return new float[]{top, rowH, rowH + gap};
+    }
+
+    /** 按豆包 26 键的真实网格换算键位（横向 10 等分，纵向按 dp 行几何）。 */
+    private static char keyAt(Object viewObj, float x, float y) {
+        if (!(viewObj instanceof View)) return 0;
+        View view = (View) viewObj;
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w <= 0 || h <= 0) return 0;
+        float unit = w / 10f;
+        float[] g = geomOf(view);
+        int row = (int) ((y - g[0]) / g[2]);
+        if (y < g[0]) return 0;
+        if (row < 0 || row > 2) return 0;
+        float fx = x / unit;
+        if (fx < 0f || fx >= 10f) return 0;
+        if (row == 0) {
+            int i = (int) fx;
+            if (i > 9) i = 9;
+            return ROW1.charAt(i);
+        }
+        if (row == 1) {
+            int i = (int) (fx + 0.5f) - 1;
+            if (i < 0) i = 0;
+            if (i > 8) i = 8;
+            return ROW2.charAt(i);
+        }
+        int i = (int) (fx - 1.5f);
+        if (i < 0) i = 0;
+        if (i > 6) i = 6;
+        return ROW3.charAt(i);
+    }
+
+    /** 键位 -> 动作名（一期只做这六个，其余二期）。 */
+    private static String actionForKey(char key) {
+        switch (Character.toLowerCase(key)) {
+            case 'z': return "selectall";
+            case 'x': return "cut";
+            case 'c': return "copy";
+            case 'v': return "paste";
+            case 'q': return "imepicker";
+            case 'n': return "parastart";
+            case 'm': return "paraend";
+            case 'j': return "docstart";
+            case 'k': return "docend";
+            case 'h': return "moveselect";
+            case 's': return "undo";
+            case 'd': return "redo";
+            default: return null;
+        }
+    }
+
+    /** 键内标签，最多两个字。 */
+    private static String labelForKey(char key) {
+        switch (Character.toLowerCase(key)) {
+            case 'z': return "全选";
+            case 'x': return "剪切";
+            case 'c': return "复制";
+            case 'v': return "粘贴";
+            case 'q': return "切换";
+            case 'n': return "段前";
+            case 'm': return "段后";
+            case 'j': return "最前";
+            case 'k': return "最后";
+            case 'h': return "划选";
+            case 's': return "撤销";
+            case 'd': return "重做";
+            default: return null;
+        }
+    }
+
+    private static float density() {
+        try {
+            return android.content.res.Resources.getSystem().getDisplayMetrics().density;
+        } catch (Throwable t) {
+            return 3f;
+        }
+    }
+
+    private static void performSwipeAction(char key) {
+        String action = actionForKey(key);
+        if (action == null) return;
+        InputConnection ic = lastIc;
+        if (ic == null) {
+            HeLog.f("SWIPE", "键 " + key + " -> " + action + " 跳过：还没有 InputConnection");
+            return;
+        }
+        long t0 = System.currentTimeMillis();
+        boolean ok = false;
+        try {
+            ic.beginBatchEdit();
+        } catch (Throwable ignored) {
+        }
+        try {
+            ok = runSwipeAction(ic, action);
+        } catch (Throwable t) {
+            HeLog.f("ERR", "下滑动作 " + action + " 异常: " + t);
+        } finally {
+            try {
+                ic.endBatchEdit();
+            } catch (Throwable ignored) {
+            }
+        }
+        HeLog.f("SWIPE", "键 " + key + " -> " + action + " ok=" + ok
+                + " 耗时=" + (System.currentTimeMillis() - t0) + "ms");
+    }
+
+    private static boolean runSwipeAction(InputConnection ic, String action) {
+        if ("selectall".equals(action)) return ic.performContextMenuAction(android.R.id.selectAll);
+        if ("cut".equals(action)) return ic.performContextMenuAction(android.R.id.cut);
+        if ("copy".equals(action)) return ic.performContextMenuAction(android.R.id.copy);
+        if ("paste".equals(action)) return ic.performContextMenuAction(android.R.id.paste);
+        if ("parastart".equals(action)) return moveToParagraph(ic, true);
+        if ("paraend".equals(action)) return moveToParagraph(ic, false);
+        if ("docstart".equals(action)) return ic.setSelection(0, 0);
+        if ("docend".equals(action)) {
+            ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            if (et == null || et.text == null) return false;
+            int end = et.text.length();
+            return ic.setSelection(end, end);
+        }
+        if ("movecursor".equals(action)) return enterMoveCursorMode();
+        if ("undo".equals(action)) return performUndoRedo(ic, true);
+        if ("redo".equals(action)) return performUndoRedo(ic, false);
+        if ("imepicker".equals(action)) return showImePicker();
+        return false;
+    }
+
+    /** 划移：进入豆包自己的「滑动移动光标」模式，之后在键盘上滑动即可挪光标。 */
+    /** 切换输入法：从豆包 IME 服务拿 InputMethodManager，弹系统选择器。 */
+    private static boolean showImePicker() {
+        try {
+            Class<?> cls = Class.forName(KEYBOARD_JNI, false, appLoader);
+            Object jni = cls.getMethod("getKeyboardJni").invoke(null);
+            if (jni == null) return false;
+            Object service = cls.getMethod("getService").invoke(jni);
+            if (!(service instanceof Context)) {
+                HeLog.f("ERR", "取 IME 服务失败: " + service);
+                return false;
+            }
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            ((Context) service).getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm == null) return false;
+            imm.showInputMethodPicker();
+            HeLog.f("SWIPE", "已弹出输入法选择器");
+            return true;
+        } catch (Throwable t) {
+            HeLog.f("ERR", "切换输入法失败: " + t);
+            return false;
+        }
+    }
+
+    /** 撤销/重做：先走编辑器上下文菜单，不行再用 Ctrl+Z / Ctrl+Y 键事件。 */
+    private static boolean performUndoRedo(InputConnection ic, boolean undo) {
+        try {
+            int id = undo ? android.R.id.undo : android.R.id.redo;
+            if (ic.performContextMenuAction(id)) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            long now = android.os.SystemClock.uptimeMillis();
+            int code = undo ? android.view.KeyEvent.KEYCODE_Z : android.view.KeyEvent.KEYCODE_Y;
+            if (!undo) code = android.view.KeyEvent.KEYCODE_Z;
+            int mods = undo ? android.view.KeyEvent.META_CTRL_ON : (android.view.KeyEvent.META_CTRL_ON | android.view.KeyEvent.META_SHIFT_ON);
+            KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, mods);
+            KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, mods);
+            ic.sendKeyEvent(down);
+            ic.sendKeyEvent(up);
+            return true;
+        } catch (Throwable t) {
+            HeLog.f("ERR", "撤销/重做键事件失败: " + t);
+            return false;
+        }
+    }
+
+    /** 剪贴板面板：豆包原生 showClipboardQuickInput(String)。 */
+    private static boolean openClipboardPanel() {
+        try {
+            Class<?> cls = Class.forName(KEYBOARD_JNI, false, appLoader);
+            Object jni = cls.getMethod("getKeyboardJni").invoke(null);
+            if (jni == null) return false;
+            cls.getMethod("showClipboardQuickInput", String.class).invoke(jni, "swipe");
+            return true;
+        } catch (Throwable t) {
+            HeLog.f("ERR", "打开剪贴板失败: " + t);
+            return false;
+        }
+    }
+
+    /** 常用语面板：1.5.7 没暴露公开入口，按候选方法名逐个尝试。 */
+    private static boolean openCommonPhrasePanel() {
+        String[] names = {"showCommonPhrase", "openCommonPhrase", "showCommonPhraseView",
+                "openCommonPhraseView", "showCommonPhrasePanel", "showQuickInput"};
+        try {
+            Class<?> cls = Class.forName(KEYBOARD_JNI, false, appLoader);
+            Object jni = cls.getMethod("getKeyboardJni").invoke(null);
+            if (jni == null) return false;
+            for (String name : names) {
+                try {
+                    cls.getMethod(name).invoke(jni);
+                    HeLog.f("SWIPE", "常用语入口命中: " + name);
+                    return true;
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            HeLog.f("ERR", "常用语没有可用入口");
+            return false;
+        } catch (Throwable t) {
+            HeLog.f("ERR", "打开常用语失败: " + t);
+            return false;
+        }
+    }
+
+    // ---- 划选：原生移动光标 + 按锚点扩展选区 ----
+    private static boolean selectMode;
+    private static int selectAnchor = -1;
+    private static int selectAppliedStart = -1;
+    private static int selectAppliedEnd = -1;
+    private static boolean selectApplying;
+    private static int selectLogs;
+    private static int selectTextLen;
+    private static float selectStartX;
+
+    private static void startSelectMode(float downX) {
+        InputConnection ic = freshIc();
+        selectMode = false;
+        selectAnchor = -1;
+        selectTextLen = 0;
+        selectLogs = 0;
+        selectStartX = downX;
+        if (ic == null) return;
+        try {
+            ExtractedText et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+            if (et != null && et.selectionStart >= 0) {
+                selectAnchor = et.selectionStart;
+                selectAppliedStart = selectAnchor;
+                selectAppliedEnd = et.selectionEnd >= 0 ? et.selectionEnd : selectAnchor;
+                selectTextLen = et.text != null ? et.text.length() : 0;
+                selectMode = true;
+            }
+        } catch (Throwable t) {
+            HeLog.f("ERR", "划选取锚点失败: " + t);
+        }
+        if (selectMode) {
+            HeLog.f("SWIPE", "划选开始 anchor=" + selectAnchor + " len=" + selectTextLen);
+        }
+    }
+
+    /** 横向位移换算成字符步进，直接把选区从锚点拉到位。 */
+    private static void applySelectByDx(float x) {
+        if (!selectMode || selectAnchor < 0 || selectApplying) return;
+        float stepPx = 10f * density();
+        int steps = (int) ((x - selectStartX) / stepPx);
+        int pos = selectAnchor + steps;
+        if (selectTextLen > 0) pos = Math.max(0, Math.min(selectTextLen, pos));
+        int s = Math.min(selectAnchor, pos);
+        int e = Math.max(selectAnchor, pos);
+        if (s == selectAppliedStart && e == selectAppliedEnd) return;
+        selectApplying = true;
+        try {
+            InputConnection ic = freshIc();
+            if (ic != null) {
+                boolean ok = ic.setSelection(s, e);
+                selectAppliedStart = s;
+                selectAppliedEnd = e;
+                if (selectLogs < 10) {
+                    selectLogs++;
+                    HeLog.f("SWIPE", "选区 " + s + ".." + e + " steps=" + steps + " ok=" + ok);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            selectApplying = false;
+        }
+    }
+
+    private static void endSelectMode() {
+        if (!selectMode) return;
+        selectMode = false;
+        selectAnchor = -1;
+        HeLog.f("SWIPE", "划选结束");
+    }
+
+    /** native 每次挪动光标都会回调这里，我们把选区从锚点拉到新光标位置。 */
+    private static void extendSelection(int newStart) {
+        if (!selectMode || selectApplying || selectAnchor < 0) return;
+        int s = Math.min(selectAnchor, newStart);
+        int e = Math.max(selectAnchor, newStart);
+        if (s == selectAppliedStart && e == selectAppliedEnd) return;
+        selectApplying = true;
+        try {
+            InputConnection ic = freshIc();
+            if (ic == null) return;
+            boolean ok = ic.setSelection(s, e);
+            selectAppliedStart = s;
+            selectAppliedEnd = e;
+            if (selectLogs < 12) {
+                selectLogs++;
+                HeLog.f("SWIPE", "选区 " + s + ".." + e + " ok=" + ok + " 来自 " + newStart);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            selectApplying = false;
+        }
+    }
+
+    /** 取当前真正生效的输入连接，避免用到旧输入框的缓存连接。 */
+    private static InputConnection freshIc() {
+        try {
+            Class<?> cls = Class.forName(KEYBOARD_JNI, false, appLoader);
+            Object jni = cls.getMethod("getKeyboardJni").invoke(null);
+            Object svc = jni.getClass().getMethod("getService").invoke(jni);
+            if (svc instanceof android.inputmethodservice.InputMethodService) {
+                InputConnection c = ((android.inputmethodservice.InputMethodService) svc).getCurrentInputConnection();
+                if (c != null) return c;
+            }
+        } catch (Throwable ignored) {
+        }
+        return lastIc;
+    }
+
+    private static boolean enterMoveCursorMode() {        try {
+            Class<?> cls = Class.forName(KEYBOARD_JNI, false, appLoader);
+            Object jni = cls.getMethod("getKeyboardJni").invoke(null);
+            if (jni == null) return false;
+            cls.getMethod("enterMoveCursorMode").invoke(jni);
+            HeLog.f("SWIPE", "已进入滑动移动光标模式");
+            return true;
+        } catch (Throwable t) {
+            HeLog.f("ERR", "进入移动光标模式失败: " + t);
+            return false;
+        }
+    }
+
+    /** 光标挪到本段段首/段尾（以换行为段界，文本开头/结尾视为段界）。 */
+    private static boolean moveToParagraph(InputConnection ic, boolean start) {
+        ExtractedText et;
+        try {
+            et = ic.getExtractedText(new ExtractedTextRequest(), 0);
+        } catch (Throwable t) {
+            return false;
+        }
+        if (et == null || et.text == null) return false;
+        CharSequence text = et.text;
+        int cursor = et.selectionStart;
+        if (cursor < 0 || cursor > text.length()) return false;
+        int target;
+        if (start) {
+            int nl = -1;
+            for (int i = cursor - 1; i >= 0; i--) {
+                if (text.charAt(i) == '\n') {
+                    nl = i;
+                    break;
+                }
+            }
+            target = nl < 0 ? 0 : nl + 1;
+        } else {
+            int nl = -1;
+            for (int i = cursor; i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    nl = i;
+                    break;
+                }
+            }
+            target = nl < 0 ? text.length() : nl;
+        }
+        return ic.setSelection(target, target);
+    }
+
+    private static String procName() {
+        try {
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.FileReader("/proc/self/cmdline"));
+            String s = br.readLine();
+            br.close();
+            return s == null ? "?" : s.replace('\u0000', ' ').trim();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** 对候选类挂触摸/绘制探针，只记前几条，用来找真正的键盘宿主。 */
+    private static void hookProbe(ClassLoader loader, String cls) {
+        try {
+            Class<?> c = Class.forName(cls, false, loader);
+            final String shortName = c.getSimpleName();
+            XC_MethodHook h = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (probeHost >= 20) return;
+                        Object a = param.args.length > 0 ? param.args[0] : null;
+                        String extra = "";
+                        if (a instanceof MotionEvent) {
+                            MotionEvent ev = (MotionEvent) a;
+                            if (ev.getActionMasked() != MotionEvent.ACTION_DOWN) return;
+                            extra = " act=DOWN x=" + (int) ev.getX() + " y=" + (int) ev.getY();
+                        }
+                        probeHost++;
+                        HeLog.f("HOST", shortName + "." + param.method.getName()
+                                + " size=" + ((View) param.thisObject).getWidth() + "x"
+                                + ((View) param.thisObject).getHeight() + extra
+                                + " children=" + (((View) param.thisObject) instanceof ViewGroup
+                                ? ((ViewGroup) param.thisObject).getChildCount() : -1));
+                    } catch (Throwable ignore) {
+                    }
+                }
+            };
+            int n = 0;
+            for (String m : new String[]{"onTouchEvent", "dispatchTouchEvent", "onDraw", "onLayout"}) {
+                java.util.Set<XC_MethodHook.Unhook> s = XposedBridge.hookAllMethods(c, m, h);
+                n += s == null ? 0 : s.size();
+            }
+            HeLog.f("INIT", "探针 " + shortName + " 挂钩数=" + n);
+        } catch (Throwable t) {
+            HeLog.f("INIT", "探针 " + cls + " 失败: " + t);
+        }
+    }
+
+    /** 抓 IME 服务本体，再从它的窗口拿到真正的 decor 视图树。 */
+    private static void hookImeAnchor(ClassLoader loader) {
+        try {
+            Class<?> c = Class.forName("com.bytedance.android.doubaoime.KeyboardJni", false, loader);
+            XposedBridge.hookAllMethods(c, "getService", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.getResult() != null) imeService = param.getResult();
+                }
+            });
+            XposedBridge.hookAllMethods(c, "startInputView", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        dumpImeWindow(param.thisObject);
+                    } catch (Throwable t) {
+                        HeLog.f("ERR", "取 IME 窗口失败(startInputView): " + t);
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(c, "onWindowShown", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        dumpImeWindow(param.thisObject);
+                    } catch (Throwable t) {
+                        HeLog.f("ERR", "取 IME 窗口失败(onWindowShown): " + t);
+                    }
+                }
+            });
+            HeLog.f("INIT", "IME 锚点已挂");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "IME 锚点失败: " + t);
+        }
+    }
+
+    private static void dumpImeWindow(Object jni) throws Exception {
+        if (imeService == null && jni != null) {
+            Class<?> c = jni.getClass();
+            while (c != null && imeService == null) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (!f.getName().equals("mImeService")) continue;
+                    f.setAccessible(true);
+                    imeService = f.get(java.lang.reflect.Modifier.isStatic(f.getModifiers()) ? null : jni);
+                    break;
+                }
+                c = c.getSuperclass();
+            }
+        }
+        if (imeService == null) {
+            HeLog.f("ERR", "imeService 为空");
+            return;
+        }
+        Object softWindow = imeService.getClass().getMethod("getWindow").invoke(imeService);
+        Object dialog = softWindow.getClass().getMethod("getWindow").invoke(softWindow);
+        View decor = ((android.view.Window) dialog).getDecorView();
+        HeLog.f("VIEW", "DECOR " + decor.getClass().getName() + " "
+                + decor.getWidth() + "x" + decor.getHeight()
+                + " children=" + ((ViewGroup) decor).getChildCount());
+        dumpHier(decor, 0, 0, "decor");
+    }
+
+    /** 只导一次视图树，看按键到底是不是子 View、有没有 keycode 字段。 */
+    private static void dumpHierarchyOnce(View root) {        if (hierDumped) return;
+        hierDumped = true;
+        hierLines = 0;
+        try {
+            dumpHier(root, 0, 0, "root");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "导出视图树失败: " + t);
+        }
+    }
+
+    private static void dumpHier(View v, int depth, int idx, String path) {
+        if (depth > 3 || hierLines > 120) return;
+        hierLines++;
+        StringBuilder sb = new StringBuilder("VIEW ");
+        sb.append(path).append(" d").append(depth).append(' ');
+        sb.append(v.getClass().getSimpleName());
+        sb.append('[').append(v.getLeft()).append(',').append(v.getTop()).append(',')
+                .append(v.getRight()).append(',').append(v.getBottom()).append(']');
+        sb.append(" ").append(v.getWidth()).append('x').append(v.getHeight());
+        if (v.getTag() != null) sb.append(" tag=").append(v.getTag());
+        sb.append(keyFields(v));
+        HeLog.f("VIEW", sb.toString());
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                dumpHier(g.getChildAt(i), depth + 1, i, path + "/" + i + ":" + g.getChildAt(i).getClass().getSimpleName());
+            }
+        }
+    }
+
+    private static String keyFields(Object o) {
+        if (!(o instanceof View)) return "";
+        StringBuilder sb = new StringBuilder();
+        Class<?> c = o.getClass();
+        while (c != null && c != Object.class) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                String n = f.getName().toLowerCase();
+                if (!n.contains("keycode") && !n.contains("char") && !n.contains("text")
+                        && !n.contains("width_weight")) continue;
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(o);
+                    if (val == null) continue;
+                    sb.append(' ').append(f.getName()).append('=');
+                    if (val instanceof char[]) sb.append(new String((char[]) val));
+                    else if (!(val instanceof android.graphics.Bitmap)) sb.append(val);
+                } catch (Throwable ignore) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return sb.toString();
+    }
+
+    /** 探测：记录原生把每个字母画在哪个坐标。 */
+    private static void probeDrawText(String text, Object[] args) {        char c = text.charAt(0);
+        Integer seen = probeCounts.get(c);
+        int n = seen == null ? 0 : seen;
+        if (n >= 3) return;
+        probeCounts.put(c, n + 1);
+        StringBuilder sb = new StringBuilder("DT ").append(c);
+        for (int i = 1; i < args.length; i++) {
+            Object a = args[i];
+            sb.append(' ').append(i).append('=');
+            if (a == null) {
+                sb.append("null");
+            } else if (a instanceof Float) {
+                sb.append((int) ((Float) a).floatValue());
+            } else if (a instanceof Number || a instanceof Boolean) {
+                sb.append(a);
+            } else {
+                sb.append(a.getClass().getSimpleName());
+            }
+        }
+        HeLog.f("PROBE", sb.toString());
+    }
+
+    /** 延迟挂标签层，避免在 onDraw 里直接改视图树。 */
+    private static final class LabelAttachTask implements Runnable {
+        private final View host;
+
+        LabelAttachTask(View host) {
+            this.host = host;
+        }
+
+        @Override
+        public void run() {
+            attachSwipeLabels(host);
+        }
+    }
+
+    /** 在键盘上叠一层只读标签层，在对应键的字母下方画 2 字功能名。 */
+    private static void attachSwipeLabels(View host) {
+        if (!(host instanceof ViewGroup)) return;
+        try {
+            ViewGroup vg = (ViewGroup) host;
+            SwipeLabelView existing = labelOverlays.get(host);
+            if (existing != null) {
+                existing.invalidate();
+                return;
+            }
+            SwipeLabelView overlay = new SwipeLabelView(host.getContext());
+            overlay.setClickable(false);
+            overlay.setFocusable(false);
+            vg.addView(overlay, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            labelOverlays.put(host, overlay);
+            HeLog.f("SWIPE", "键内功能标签层已挂上");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "挂标签层失败: " + t);
+        }
+    }
+
+    private static final class SwipeLabelView extends View {
+        private final android.graphics.Paint textPaint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final float density;
+
+        SwipeLabelView(Context context) {
+            super(context);
+            density = context.getResources().getDisplayMetrics().density;
+            textPaint.setColor(0xC93A3D42);
+            textPaint.setTextAlign(android.graphics.Paint.Align.CENTER);
+            textPaint.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            View host = (View) getParent();
+            if (host == null) return;
+            float unit = host.getWidth() / 10f;
+            float[] g = geomOf(host);
+            float top = g[0];
+            float rowH = g[1];
+            float pitch = g[2];
+            textPaint.setTextSize(Math.min(9.4f * density, 0.38f * unit));
+            float baselineOff = rowH - 2.6f * density;
+            for (int row = 0; row < 3; row++) {
+                String keys = row == 0 ? ROW1 : (row == 1 ? ROW2 : ROW3);
+                float firstCenter = row == 0 ? 0.5f * unit : (row == 1 ? unit : 2f * unit);
+                float y = top + row * pitch + baselineOff;
+                for (int i = 0; i < keys.length(); i++) {
+                    drawLabel(canvas, keys.charAt(i), firstCenter + i * unit, y);
+                }
+            }
+        }
+
+        private void drawLabel(Canvas canvas, char key, float cx, float cy) {
+            String label = labelForKey(key);
+            if (label == null) return;
+            canvas.drawText(label, cx, cy, textPaint);
+        }
     }
 
     // =====================================================================
