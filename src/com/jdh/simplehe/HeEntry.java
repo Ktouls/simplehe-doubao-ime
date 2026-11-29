@@ -977,12 +977,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
     // =====================================================================
 
     private static void hookCandidateTouch(Class<?> keyboard) {
-        Method up = findMethod(keyboard, "onCandidateBarItemButtonUp",
-                int.class, int.class, int.class,
-                String.class, String.class, String.class, String.class,
-                int.class, int.class, boolean.class, boolean.class);
-        if (up != null) {
-            XposedBridge.hookMethod(up, new XC_MethodHook() {
+        // 1.5.8 的 onCandidateBarItemButtonUp 末尾多了 Runnable 参数（11 参），
+        // 1.5.7 是 10 参。按名字 hook 所有重载，避免写死签名导致漏挂。
+        try {
+            XposedBridge.hookAllMethods(keyboard, "onCandidateBarItemButtonUp", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
@@ -992,9 +990,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     }
                 }
             });
-            HeLog.f("INIT", "候选点击 Hook 已安装");
-        } else {
-            HeLog.f("ERR", "未找到 onCandidateBarItemButtonUp");
+            HeLog.f("INIT", "候选点击 Hook 已安装（全重载）");
+        } catch (Throwable t) {
+            HeLog.f("ERR", "未找到 onCandidateBarItemButtonUp: " + t);
         }
 
         Method down = findMethod(keyboard, "onCandidateBarItemButtonDown",
@@ -1458,6 +1456,10 @@ public final class HeEntry implements IXposedHookLoadPackage {
         Object[] args = param.args;
         if (args == null || args.length < 1 || !(args[0] instanceof CharSequence)) return;
         String origin = args[0].toString();
+        // 与 onCommitText/onDoCommit 一致：任何上屏都要清掉点击挂起的分段判定，
+        // 否则 executeCommit 上屏后 pendingPartialClick 残留，下一帧短编码会被
+        // 误判成分段选词，导致后续候选注入中断（何方神圣消失、退化成很+uu分段）。
+        resetPartialSelection();
         if (!cfgSpaceOverride || !spaceArmed) return;
         spaceArmed = false;
         long now = System.currentTimeMillis();
