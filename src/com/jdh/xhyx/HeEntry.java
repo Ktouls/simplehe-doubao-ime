@@ -1,4 +1,4 @@
-package com.jdh.simplehe;
+package com.jdh.xhyx;
 
 import android.graphics.Typeface;
 import android.view.ViewConfiguration;
@@ -55,7 +55,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static final String TARGET = "com.bytedance.android.doubaoime";
     private static final String KEYBOARD_JNI = TARGET + ".KeyboardJni";
     private static final String IC_WRAPPER = "com.bytedance.android.input.editor.InputConnectionWrapper";
-    private static final String MODULE_PKG = "com.jdh.simplehe";
+    private static final String MODULE_PKG = "com.jdh.xhyx";
     private static final String DICT_ASSET = "assets/jdh_dict_multi.txt";
 
     private static final String CONFIG_FILE = "/sdcard/Download/jdh_config";
