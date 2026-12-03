@@ -15,7 +15,7 @@
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="为小鹤双拼提供简单鹤的首选置顶与精确上屏，其余候选完整保留豆包原生结果。" />
+            android:value="为小鹤双拼提供小鹤音形候选、精确首选置顶与空格上屏。" />
         <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:value="com.bytedance.android.doubaoime" />
     </application>
