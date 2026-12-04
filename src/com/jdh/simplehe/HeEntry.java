@@ -1432,9 +1432,9 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (comp == null || comp.isEmpty()) return false;
         long at = composingAt;
         if (at <= 0 || now - at > cfgStaleGuardMs) return false;
-        String cur = comp.trim().toLowerCase();
+        String cur = comp.trim().toLowerCase().replace("'", "");
         if (cur.isEmpty() || !isTypingCode(cur)) return false;
-        String snap = paint.code.trim().toLowerCase();
+        String snap = paint.code.trim().toLowerCase().replace("'", "");
         return !cur.equals(snap);
     }
 
