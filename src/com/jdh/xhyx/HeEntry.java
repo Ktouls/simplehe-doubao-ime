@@ -1432,9 +1432,12 @@ public final class HeEntry implements IXposedHookLoadPackage {
         if (comp == null || comp.isEmpty()) return false;
         long at = composingAt;
         if (at <= 0 || now - at > cfgStaleGuardMs) return false;
-        String cur = comp.trim().toLowerCase();
+        // 豆包编码栏会插入单引号分隔音节（如 da'j），而快照编码来自另一路、是无引号的 daj。
+        // 直接比较会把同一码误判成"快照陈旧"，导致带形码时空格永远不替换（上屏豆包首选）。
+        // 比较前统一去掉单引号；真正的新码（dajx vs daj）仍能识别为陈旧，保护不失效。
+        String cur = comp.trim().toLowerCase().replace("'", "");
         if (cur.isEmpty() || !isTypingCode(cur)) return false;
-        String snap = paint.code.trim().toLowerCase();
+        String snap = paint.code.trim().toLowerCase().replace("'", "");
         return !cur.equals(snap);
     }
 
