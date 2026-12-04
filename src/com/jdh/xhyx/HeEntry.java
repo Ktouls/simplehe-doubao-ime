@@ -197,7 +197,7 @@ public final class HeEntry implements IXposedHookLoadPackage {
     /** 最近一帧快照的时间，用于诊断"空格时快照有多旧"。 */
     private static volatile long snapshotAt;
     /** 保护窗口：输入变化后多久内认为快照可能落后；0 表示关闭该保护。 */
-    private static volatile long cfgStaleGuardMs = 300L;
+    private static volatile long cfgStaleGuardMs = 100L;
 
     // ---- 点击判定打点（排查"单击被当成长按"） ----
     /** 按下时刻（onCandidateBarItemButtonDown 捕获），0 表示没捕获到 DOWN。 */
