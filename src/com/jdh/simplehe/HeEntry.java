@@ -66,6 +66,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
     private static final int ARG_AUX_1 = 3;
     private static final int ARG_AUX_2 = 4;
     private static final int ARG_CODE = 6;
+    /** 渲染类型数组：决定每格渲染成哪种 View（9=手写找字图标+文字），此前一直漏同步。 */
+    private static final int ARG_RENDER_TYPE = 7;
     private static final int ARG_IDS = 8;
     private static final int ARG_TYPES = 10;
     private static final int ARG_OFFSETS = 18;
@@ -685,6 +687,8 @@ public final class HeEntry implements IXposedHookLoadPackage {
 
     private static void merge(Object[] args, String code, String[] words, String[] mine,
                               int[] ids, int[] types, boolean exact) {
+        int[] inRenderType = args.length > ARG_RENDER_TYPE && args[ARG_RENDER_TYPE] instanceof int[]
+                ? ((int[]) args[ARG_RENDER_TYPE]).clone() : null;
         int maxTotal = cfgMaxTotal;
         int own = Math.min(mine.length, maxTotal);
         if (own == 0) {
@@ -744,6 +748,14 @@ public final class HeEntry implements IXposedHookLoadPackage {
         }
         syncAuxArray(args, ARG_AUX_1, origIdx, shown.length);
         syncAuxArray(args, ARG_AUX_2, origIdx, shown.length);
+        // args[7] 是渲染类型数组（9=手写找字 View），决定每格画成什么控件。
+        // 必须和文字/辅助串一样按 origIdx 搬家，否则功能格的 type=9 留在旧物理格位，
+        // 与搬到新位置的"手写找字"文字脱钩 → 手图标粘到简单鹤词上。
+        syncRenderType(args, inRenderType, origIdx, shown.length);
+        // args[10] 是白框/首选高亮标志。resizeArrays 里它按物理位置复制、没跟文字搬家，
+        // 导致功能键(手写找字)的白框滞留在旧格位、落到别的词(窘)上。
+        // 按 origIdx 同步：功能格的白框跟着功能键文字走，注入格不高亮。
+        syncFirstFlag(args, origIdx, shown.length);
 
         lastIds = args[ARG_IDS] instanceof int[] ? (int[]) args[ARG_IDS] : null;
         lastTypes = args[ARG_TYPES] instanceof int[] ? (int[]) args[ARG_TYPES] : null;
@@ -754,6 +766,41 @@ public final class HeEntry implements IXposedHookLoadPackage {
                     + (shown.length - own) + "格 = " + shown.length
                     + " 注入格种子=格" + seed);
         }
+    }
+
+    /**
+     * 同步渲染类型数组 args[7]（决定每格画成哪种 View，9=手写找字）。
+     * 与文字/辅助串用同一 origIdx 映射：注入格取首个普通词类型，豆包格按原下标搬家。
+     * 这样功能格的渲染类型(9)始终跟着它的文字走，图标不再错位。
+     */
+    private static void syncRenderType(Object[] args, int[] src, int[] origIdx, int total) {
+        if (args.length <= ARG_RENDER_TYPE || !(args[ARG_RENDER_TYPE] instanceof int[])) return;
+        if (src == null) return;
+        int normal = 0;
+        for (int v : src) { if (v != 9) { normal = v; break; } }
+        int[] copy = new int[total];
+        for (int i = 0; i < total; i++) {
+            int j = origIdx[i];
+            if (j >= 0 && j < src.length) {
+                copy[i] = src[j];
+            } else {
+                copy[i] = normal;
+            }
+        }
+        args[ARG_RENDER_TYPE] = copy;
+    }
+
+    /**
+     * args[10]（白框/首选高亮标志）：让高亮落在简单鹤置顶首选(第 0 格)上。
+     * 原生第 0 格=1(首选)，但 resizeArrays 按物理位置复制，注入后高亮滞留在旧格位。
+     * 这里直接指定：第 0 格(简单鹤置顶词)高亮，其余格(含豆包词、功能键)不高亮；
+     * 功能键的白框由它自己的 View 绘制，不依赖此标志。
+     */
+    private static void syncFirstFlag(Object[] args, int[] origIdx, int total) {
+        if (args.length <= ARG_TYPES || !(args[ARG_TYPES] instanceof int[])) return;
+        int[] copy = new int[total];
+        if (total > 0) copy[0] = 1;   // 简单鹤置顶首选高亮
+        args[ARG_TYPES] = copy;
     }
 
     private static boolean containsWord(String[] arr, int count, String target) {
